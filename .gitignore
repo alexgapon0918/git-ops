@@ -1,0 +1,55 @@
+# Terraform
+*.tfstate
+*.tfstate.*
+*.tfvars
+!example.tfvars
+.terraform/
+.terraform.lock.hcl
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# SOPS decrypted files (never commit)
+*.dec.json
+*.dec.yaml
+*.decrypted.*
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Secrets (never commit plaintext secrets)
+secrets.json
+*.pem
+*.key
+
+# Logs
+*.log
+
+# Python (for scripts)
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+venv/
+
+# Terraform plan files
+tfplan
+tfplan-*
+
+# MCP
+.playwright-mcp
+.mcp.json
+
+# Screenshots (Playwright)
+*.png

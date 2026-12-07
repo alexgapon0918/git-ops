@@ -1,0 +1,110 @@
+# Drift Detection - Scheduled workflow to detect infrastructure drift
+# Runs daily and posts results to Slack
+
+name: Drift Detection
+
+on:
+  schedule:
+    - cron: '0 6 * * *'  # Daily at 6 AM UTC
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to check'
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+          - all
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  detect-drift:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    strategy:
+      matrix:
+        environment: ${{ github.event_name == 'schedule' && fromJson('["staging"]') || (inputs.environment == 'all' && fromJson('["staging"]') || fromJson(format('["{0}"]', inputs.environment))) }}
+      fail-fast: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: drift-detection-${{ matrix.environment }}-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.14.6
+
+      - name: Install SOPS
+        run: |
+          SOPS_VERSION=3.9.4
+          curl -LO "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.linux.amd64"
+          sudo install sops-v${SOPS_VERSION}.linux.amd64 /usr/local/bin/sops
+          sops --version
+
+      - name: Terraform Init
+        run: |
+          cd terraform/${{ matrix.environment }}
+          terraform init -lock=false
+
+      - name: Terraform Plan (Drift Detection)
+        id: plan
+        run: |
+          cd terraform/${{ matrix.environment }}
+          terraform plan -detailed-exitcode -no-color -lock=false 2>&1 | tee plan_output.txt || true
+
+          # Exit codes: 0 = no changes, 1 = error, 2 = changes detected
+          EXIT_CODE=${PIPESTATUS[0]}
+          echo "exit_code=$EXIT_CODE" >> $GITHUB_OUTPUT
+
+          if [ $EXIT_CODE -eq 0 ]; then
+            echo "drift_detected=false" >> $GITHUB_OUTPUT
+            echo "status=No drift detected" >> $GITHUB_OUTPUT
+          elif [ $EXIT_CODE -eq 2 ]; then
+            echo "drift_detected=true" >> $GITHUB_OUTPUT
+            echo "status=Drift detected!" >> $GITHUB_OUTPUT
+          else
+            echo "drift_detected=error" >> $GITHUB_OUTPUT
+            echo "status=Error running plan" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Notify Slack (Drift Detected)
+        if: steps.plan.outputs.drift_detected == 'true'
+        uses: slackapi/slack-github-action@v1.25.0
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "text": "Infrastructure Drift Detected",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Infrastructure Drift Detected*\n\nEnvironment: `${{ matrix.environment }}`\nStatus: ${{ steps.plan.outputs.status }}\n\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Details>"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+      - name: Upload Plan Output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: plan-${{ matrix.environment }}
+          path: terraform/${{ matrix.environment }}/plan_output.txt
+          retention-days: 7

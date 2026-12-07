@@ -1,0 +1,156 @@
+# Replaces the broken Atlantis flow for terraform/shared/.
+#
+# Why this exists: Atlantis was referenced in atlantis.yaml but never wired up
+# to the repo (no webhook, no GitHub App). PRs touching terraform/shared/ have
+# been merging without their plans applied, accumulating drift in state. This
+# workflow restores a working plan-on-PR / apply-on-merge loop.
+#
+# Pattern matches the existing deploy.yml (apply-on-merge, no manual approval).
+# To add an approval gate later, wrap the apply job in a GitHub Environment
+# with a required reviewer (web UI — API rejects this on Team plan).
+
+name: Terraform Shared
+
+on:
+  pull_request:
+    paths:
+      - 'terraform/shared/**'
+      - 'terraform/modules/ecr/**'
+      - '.github/workflows/terraform-shared.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'terraform/shared/**'
+      - 'terraform/modules/ecr/**'
+      - '.github/workflows/terraform-shared.yml'
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+env:
+  AWS_REGION: us-east-1
+  TF_DIR: terraform/shared
+  TF_VERSION: 1.14.6
+
+concurrency:
+  group: terraform-shared
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.event_name == 'pull_request'
+    name: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform init -input=false -no-color
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: ${{ env.TF_DIR }}
+        # `set +e` so a non-zero plan exit (1 = error, 2 = changes pending) still
+        # lets the comment step run. Real success requires the comment step to
+        # examine PLAN_EXITCODE.
+        # Capture stdout+stderr to a file via redirect (NOT a pipe). PIPESTATUS
+        # via `tee` proved unreliable in GitHub Actions's bash -e {0} wrapper —
+        # the wrapper appears to swallow PIPESTATUS, leaving exitcode always 0.
+        # Direct $? after the redirect gives terraform's real exit code.
+        run: |
+          set +e
+          terraform plan -no-color -detailed-exitcode -out=tfplan > plan-output.txt 2>&1
+          exitcode=$?
+          cat plan-output.txt
+          echo "exitcode=$exitcode" >> $GITHUB_OUTPUT
+
+      - name: Comment plan on PR
+        if: always()
+        uses: actions/github-script@v7
+        env:
+          PLAN_EXITCODE: ${{ steps.plan.outputs.exitcode }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const planPath = path.join('${{ env.TF_DIR }}', 'plan-output.txt');
+            let output = '';
+            try {
+              output = fs.readFileSync(planPath, 'utf8');
+            } catch (e) {
+              output = '(plan-output.txt missing — see workflow logs)';
+            }
+            const truncated = output.length > 60000
+              ? output.slice(0, 60000) + '\n\n...[truncated, see workflow logs for full output]...\n'
+              : output;
+            const exitcode = process.env.PLAN_EXITCODE;
+            // 0 = no changes, 1 = error, 2 = changes pending
+            const header = exitcode === '0'
+              ? '### ✅ Terraform Plan — `shared` (no changes)'
+              : exitcode === '2'
+                ? '### 📋 Terraform Plan — `shared` (changes pending)'
+                : '### ❌ Terraform Plan — `shared` (error)';
+            const body = [
+              header,
+              '',
+              '<details><summary>Plan output</summary>',
+              '',
+              '```hcl',
+              truncated,
+              '```',
+              '',
+              '</details>',
+            ].join('\n');
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: body
+            });
+
+      - name: Fail job if plan errored
+        if: steps.plan.outputs.exitcode == '1'
+        run: |
+          echo "::error::terraform plan errored — see comment on PR"
+          exit 1
+
+  apply:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform init -input=false -no-color
+
+      - name: Terraform Apply
+        working-directory: ${{ env.TF_DIR }}
+        run: terraform apply -auto-approve -no-color -input=false

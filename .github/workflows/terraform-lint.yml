@@ -1,0 +1,63 @@
+# Terraform linting and validation workflow
+
+name: Terraform Lint
+
+on:
+  pull_request:
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/terraform-lint.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'terraform/**'
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    name: Terraform Lint
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.14.6
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive terraform/
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: v0.50.0
+
+      - name: Init TFLint
+        run: tflint --init
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run TFLint (staging)
+        run: |
+          cd terraform/staging
+          tflint --format=compact
+
+      - name: Run TFLint (production)
+        run: |
+          cd terraform/production
+          tflint --format=compact
+
+      - name: Terraform Validate (staging)
+        run: |
+          cd terraform/staging
+          terraform init -backend=false
+          terraform validate
+
+      - name: Terraform Validate (production)
+        run: |
+          cd terraform/production
+          terraform init -backend=false
+          terraform validate

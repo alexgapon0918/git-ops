@@ -1,0 +1,159 @@
+# Deploy frontend workflow - receives repository_dispatch from frontend repo
+# or can be triggered manually
+
+name: Deploy Frontend
+
+on:
+  repository_dispatch:
+    types: [deploy-frontend]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+      artifact_url:
+        description: 'URL to download frontend build artifact (optional - for manual deploys)'
+        required: false
+        type: string
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Parse inputs
+        id: inputs
+        run: |
+          if [ "${{ github.event_name }}" == "repository_dispatch" ]; then
+            echo "environment=${{ github.event.client_payload.environment }}" >> $GITHUB_OUTPUT
+            echo "artifact_url=${{ github.event.client_payload.artifact_url }}" >> $GITHUB_OUTPUT
+            echo "version=${{ github.event.client_payload.version }}" >> $GITHUB_OUTPUT
+            echo "triggered_by=${{ github.event.client_payload.triggered_by }}" >> $GITHUB_OUTPUT
+          else
+            echo "environment=${{ inputs.environment }}" >> $GITHUB_OUTPUT
+            echo "artifact_url=${{ inputs.artifact_url }}" >> $GITHUB_OUTPUT
+            echo "version=manual-$(date +%Y%m%d-%H%M%S)" >> $GITHUB_OUTPUT
+            echo "triggered_by=${{ github.actor }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: deploy-frontend-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download frontend artifact
+        if: steps.inputs.outputs.artifact_url != ''
+        run: |
+          mkdir -p dist
+          curl -L "${{ steps.inputs.outputs.artifact_url }}" -o frontend.zip
+          unzip frontend.zip -d dist/
+          echo "Downloaded and extracted frontend artifact"
+          ls -la dist/
+
+      - name: Get S3 bucket name
+        id: bucket
+        run: |
+          ENVIRONMENT=${{ steps.inputs.outputs.environment }}
+          echo "name=goodloan-${ENVIRONMENT}-frontend" >> $GITHUB_OUTPUT
+
+      - name: Get CloudFront distribution ID
+        id: cloudfront
+        run: |
+          ENVIRONMENT=${{ steps.inputs.outputs.environment }}
+
+          # Get distribution ID by looking for the one with the matching alias
+          if [ "$ENVIRONMENT" == "staging" ]; then
+            ALIAS="staging-app.gdln-app.com"
+          else
+            ALIAS="app.gdln-app.com"
+          fi
+
+          DIST_ID=$(aws cloudfront list-distributions \
+            --query "DistributionList.Items[?contains(Aliases.Items, '${ALIAS}')].Id | [0]" \
+            --output text)
+
+          echo "distribution_id=$DIST_ID" >> $GITHUB_OUTPUT
+          echo "Found CloudFront distribution: $DIST_ID for alias: $ALIAS"
+
+      - name: Deploy to S3
+        run: |
+          BUCKET=${{ steps.bucket.outputs.name }}
+
+          if [ -d "dist" ] && [ "$(ls -A dist)" ]; then
+            echo "Syncing dist/ to s3://$BUCKET/"
+            aws s3 sync dist/ s3://$BUCKET/ --delete
+          else
+            echo "Error: No frontend artifacts found in dist/"
+            echo "If this is a manual deploy, please provide an artifact URL"
+            exit 1
+          fi
+
+      - name: Invalidate CloudFront cache
+        run: |
+          DIST_ID=${{ steps.cloudfront.outputs.distribution_id }}
+
+          echo "Invalidating CloudFront distribution: $DIST_ID"
+          INVALIDATION_ID=$(aws cloudfront create-invalidation \
+            --distribution-id $DIST_ID \
+            --paths "/*" \
+            --query 'Invalidation.Id' \
+            --output text)
+
+          echo "Created invalidation: $INVALIDATION_ID"
+
+      - name: Notify Slack on success
+        if: success()
+        uses: slackapi/slack-github-action@v1.25.0
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "text": "Frontend Deployment Successful",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Frontend Deployment Successful*\n\nEnvironment: `${{ steps.inputs.outputs.environment }}`\nVersion: `${{ steps.inputs.outputs.version }}`\nTriggered by: ${{ steps.inputs.outputs.triggered_by }}"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+      - name: Notify Slack on failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.25.0
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "text": "Frontend Deployment Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Frontend Deployment Failed*\n\nEnvironment: `${{ steps.inputs.outputs.environment }}`\nVersion: `${{ steps.inputs.outputs.version }}`\nTriggered by: ${{ steps.inputs.outputs.triggered_by }}\n\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Run>"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}

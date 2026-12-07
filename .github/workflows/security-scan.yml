@@ -1,0 +1,44 @@
+# Security Scanning - Runs on PRs to check for security issues in Terraform code
+# Note: SARIF upload removed — requires GitHub Advanced Security (not available on Team plan)
+# Scan results are printed to CI logs instead.
+
+name: Security Scan
+
+on:
+  pull_request:
+    paths:
+      - 'terraform/**'
+  push:
+    branches: [main]
+    paths:
+      - 'terraform/**'
+
+jobs:
+  checkov:
+    name: Checkov Policy Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: terraform/
+          soft_fail: true
+          output_format: cli
+
+  trivy:
+    name: Trivy IaC Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Trivy
+        uses: aquasecurity/trivy-action@v0.35.0
+        with:
+          scan-type: 'config'
+          scan-ref: 'terraform/'
+          severity: 'CRITICAL,HIGH,MEDIUM'
+          exit-code: '0'

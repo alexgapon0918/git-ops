@@ -1,0 +1,185 @@
+# Deploy workflow - receives repository_dispatch from backend/calculations repos
+# or can be triggered manually
+
+name: Deploy
+
+on:
+  repository_dispatch:
+    types: [deploy]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+      component:
+        description: 'Component to deploy'
+        required: true
+        type: choice
+        options:
+          - backend
+          - calculations
+      tag:
+        description: 'Image tag to deploy'
+        required: true
+        type: string
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy-${{ github.event_name == 'repository_dispatch' && github.event.client_payload.environment || inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Parse inputs
+        id: inputs
+        run: |
+          if [ "${{ github.event_name }}" == "repository_dispatch" ]; then
+            echo "environment=${{ github.event.client_payload.environment }}" >> $GITHUB_OUTPUT
+            echo "component=${{ github.event.client_payload.component }}" >> $GITHUB_OUTPUT
+            echo "tag=${{ github.event.client_payload.image_tag }}" >> $GITHUB_OUTPUT
+            echo "triggered_by=${{ github.event.client_payload.triggered_by }}" >> $GITHUB_OUTPUT
+          else
+            echo "environment=${{ inputs.environment }}" >> $GITHUB_OUTPUT
+            echo "component=${{ inputs.component }}" >> $GITHUB_OUTPUT
+            echo "tag=${{ inputs.tag }}" >> $GITHUB_OUTPUT
+            echo "triggered_by=${{ github.actor }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-session-name: deploy-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Verify ECR image exists
+        run: |
+          ECR_REGISTRY=${{ steps.login-ecr.outputs.registry }}
+          COMPONENT=${{ steps.inputs.outputs.component }}
+          TAG=${{ steps.inputs.outputs.tag }}
+
+          echo "Verifying image: $ECR_REGISTRY/goodloan-$COMPONENT:$TAG"
+
+          aws ecr describe-images \
+            --repository-name goodloan-$COMPONENT \
+            --image-ids imageTag=$TAG \
+            --region ${{ env.AWS_REGION }} || {
+              echo "Error: Image goodloan-$COMPONENT:$TAG not found in ECR"
+              exit 1
+            }
+
+      - name: Update versions.json
+        run: |
+          ENVIRONMENT=${{ steps.inputs.outputs.environment }}
+          COMPONENT=${{ steps.inputs.outputs.component }}
+          TAG=${{ steps.inputs.outputs.tag }}
+
+          cd terraform/$ENVIRONMENT
+
+          # Update the component version
+          jq ".$COMPONENT = \"$TAG\"" versions.json > tmp.json
+          mv tmp.json versions.json
+
+          echo "Updated versions.json:"
+          cat versions.json
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.14.6
+
+      - name: Install SOPS
+        run: |
+          SOPS_VERSION=3.9.4
+          curl -LO "https://github.com/getsops/sops/releases/download/v${SOPS_VERSION}/sops-v${SOPS_VERSION}.linux.amd64"
+          sudo install sops-v${SOPS_VERSION}.linux.amd64 /usr/local/bin/sops
+          sops --version
+
+      - name: Terraform Init
+        run: |
+          cd terraform/${{ steps.inputs.outputs.environment }}
+          terraform init
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          cd terraform/${{ steps.inputs.outputs.environment }}
+          terraform plan -no-color -out=tfplan
+        continue-on-error: true
+
+      - name: Terraform Apply
+        if: steps.plan.outcome == 'success'
+        run: |
+          cd terraform/${{ steps.inputs.outputs.environment }}
+          terraform apply -auto-approve tfplan
+
+      - name: Commit version update
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add terraform/${{ steps.inputs.outputs.environment }}/versions.json
+          git commit -m "Deploy ${{ steps.inputs.outputs.component }}:${{ steps.inputs.outputs.tag }} to ${{ steps.inputs.outputs.environment }}"
+          git pull --rebase origin main
+          git push
+
+      - name: Notify Slack on success
+        if: success()
+        uses: slackapi/slack-github-action@v1.25.0
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "text": "Deployment Successful",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Deployment Successful*\n\nComponent: `${{ steps.inputs.outputs.component }}`\nTag: `${{ steps.inputs.outputs.tag }}`\nEnvironment: `${{ steps.inputs.outputs.environment }}`\nTriggered by: ${{ steps.inputs.outputs.triggered_by }}"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+      - name: Notify Slack on failure
+        if: failure()
+        uses: slackapi/slack-github-action@v1.25.0
+        with:
+          channel-id: ${{ secrets.SLACK_CHANNEL_ID }}
+          payload: |
+            {
+              "text": "Deployment Failed",
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "*Deployment Failed*\n\nComponent: `${{ steps.inputs.outputs.component }}`\nTag: `${{ steps.inputs.outputs.tag }}`\nEnvironment: `${{ steps.inputs.outputs.environment }}`\nTriggered by: ${{ steps.inputs.outputs.triggered_by }}\n\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Run>"
+                  }
+                }
+              ]
+            }
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}

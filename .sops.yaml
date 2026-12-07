@@ -1,0 +1,13 @@
+# SOPS configuration for encrypted secrets management
+# Uses AWS KMS keys for environment-specific encryption
+
+creation_rules:
+  # Staging environment secrets
+  - path_regex: terraform/staging/.*\.enc\.(yaml|json)$
+    kms: arn:aws:kms:us-east-1:281759638442:alias/goodloan-staging-sops-key
+
+  # Production environment secrets
+  - path_regex: terraform/production/.*\.enc\.(yaml|json)$
+    kms: arn:aws:kms:us-east-1:281759638442:alias/goodloan-production-sops-key
+
+# KMS keys created via terraform/shared

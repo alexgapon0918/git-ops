@@ -1,0 +1,98 @@
+@startuml architecture-overview
+!theme plain
+skinparam backgroundColor #FAFAFA
+skinparam defaultFontSize 12
+skinparam defaultFontName Arial
+
+' Nike Ski Suite Pale Colors
+skinparam rectangle {
+    BackgroundColor<<aws>> #E8F4F8
+    BorderColor<<aws>> #B8D4E3
+    BackgroundColor<<cdn>> #E3F0E8
+    BorderColor<<cdn>> #B3D4C3
+    BackgroundColor<<compute>> #F0E8F4
+    BorderColor<<compute>> #D4B8E3
+    BackgroundColor<<data>> #FFF0E8
+    BorderColor<<data>> #E3D4B8
+    BackgroundColor<<observability>> #E8F0FF
+    BorderColor<<observability>> #B8D4FF
+    BackgroundColor<<network>> #F4F0E8
+    BorderColor<<network>> #E3D4B3
+}
+
+skinparam cloud {
+    BackgroundColor #E8F4F8
+    BorderColor #B8D4E3
+}
+
+skinparam node {
+    BackgroundColor #FFFFFF
+    BorderColor #CCCCCC
+}
+
+title GoodLoan Infrastructure Architecture
+
+cloud "AWS Cloud" as aws {
+
+    rectangle "**Route53**\nDNS" as route53 <<aws>>
+
+    together {
+        rectangle "**CloudFront**\nCDN" as cloudfront <<cdn>>
+        rectangle "**S3**\nFrontend Assets" as s3 <<cdn>>
+    }
+
+    rectangle "**Application Load Balancer**\nHTTPS Termination" as alb <<compute>>
+
+    together {
+        rectangle "**ECS Fargate**\nBackend Service\n(Port 8000)" as backend <<compute>>
+        rectangle "**ECS Fargate**\nCalculations Service\n(Port 8080, Internal)" as calculations <<compute>>
+    }
+
+    together {
+        rectangle "**RDS PostgreSQL**\nSales DB" as rds_sales <<data>>
+        rectangle "**RDS PostgreSQL**\nAuth DB" as rds_auth <<data>>
+    }
+
+    rectangle "**OTEL Collector**\nTelemetry Aggregation\n(Ports 4317/4318)" as otel <<observability>>
+
+    together {
+        rectangle "**AWS Managed\nPrometheus**\nMetrics" as prometheus <<observability>>
+        rectangle "**OpenSearch**\nLogs & Traces" as opensearch <<observability>>
+    }
+
+    rectangle "**AWS Managed\nGrafana**\nDashboards" as grafana <<observability>>
+
+    rectangle "**Bastion Host**\nL2TP/IPSec VPN\nGateway" as bastion <<network>>
+
+    rectangle "**Cloud Map**\nService Discovery\n({env}.local)" as cloudmap <<network>>
+}
+
+actor "Internet\nUsers" as internet
+actor "VPN\nClients" as vpn
+
+' Connections
+internet --> route53 : DNS Lookup
+route53 --> cloudfront : app.domain
+route53 --> alb : api-v2.domain
+cloudfront --> s3 : Origin
+alb --> backend : HTTP/8000
+backend --> calculations : "Service Discovery\n(calculations.{env}.local)"
+backend --> rds_sales : PostgreSQL/5432
+backend --> rds_auth : PostgreSQL/5432
+backend --> otel : OTLP
+calculations --> otel : OTLP
+otel --> prometheus : Remote Write
+otel --> opensearch : Logs/Traces
+prometheus --> grafana : Metrics
+vpn --> bastion : L2TP/IPSec
+bastion --> rds_sales : "VPN Access"
+bastion --> rds_auth : "VPN Access"
+bastion --> opensearch : "VPN Access"
+
+note right of bastion
+  VPN required for:
+  - RDS database access (sales + auth)
+  - OpenSearch dashboards
+end note
+
+@enduml
